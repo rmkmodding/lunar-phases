@@ -1,3 +1,7 @@
+#include <atomic>
+#include <cstdint>
+#include <utility>
+
 #include <RED4ext/RED4ext.hpp>
 #include <RED4ext/Memory/SharedPtr.hpp>
 #include <RED4ext/ResourceLoader.hpp>
@@ -6,6 +10,10 @@
 #include "Hooks.hpp"
 #include "LuminosityPatch.hpp"
 #include "LunarPhases.hpp"
+
+#ifndef RED4EXT_V1_RUNTIME_VERSION_2_51
+#error "LunarPhases requires a RED4ext.SDK with game 2.51 support (RED4EXT_V1_RUNTIME_VERSION_2_51)."
+#endif
 
 namespace LunarPhases
 {
@@ -83,7 +91,7 @@ RED4ext::CClass* LunarPhasesNative::GetNativeType()
 
 // ─── Scripting ABI wrappers ──────────────────────────────────────────────────
 
-static void SetPhase(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, int64_t)
+static void SetPhase(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, const RED4ext::rtti::IType*)
 {
     int32_t phase = 0;
     RED4ext::GetParameter(aFrame, &phase);
@@ -101,14 +109,14 @@ static void SetPhase(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*,
     LuminosityPatch::ApplyPhase(phase);
 }
 
-static void GetPhase(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, int32_t* aOut, int64_t)
+static void GetPhase(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, int32_t* aOut, const RED4ext::rtti::IType*)
 {
     aFrame->code++;
     if (aOut)
         *aOut = g_currentPhase.load(std::memory_order_relaxed);
 }
 
-static void SetMoonColor(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, int64_t)
+static void SetMoonColor(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, const RED4ext::rtti::IType*)
 {
     float r = 1.0f, g = 1.0f, b = 1.0f;
     RED4ext::GetParameter(aFrame, &r);
@@ -118,14 +126,15 @@ static void SetMoonColor(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, vo
     LuminosityPatch::SetColorTint(r, g, b);
 }
 
-static void SetStarDimming(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, int64_t)
+static void SetStarDimming(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, const RED4ext::rtti::IType*)
 {
     bool enabled = false;
     RED4ext::GetParameter(aFrame, &enabled);
     aFrame->code++;
     LuminosityPatch::SetStarDimming(enabled);
 }
-static void SetMoonLightScaling(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, int64_t)
+
+static void SetMoonLightScaling(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, const RED4ext::rtti::IType*)
 {
     bool enabled = true;
     RED4ext::GetParameter(aFrame, &enabled);
@@ -133,13 +142,14 @@ static void SetMoonLightScaling(RED4ext::IScriptable*, RED4ext::CStackFrame* aFr
     LuminosityPatch::SetMoonLightScaling(enabled);
 }
 
-static void SetStarBrightness(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, int64_t)
+static void SetStarBrightness(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, const RED4ext::rtti::IType*)
 {
     float multiplier = 1.0f;
     RED4ext::GetParameter(aFrame, &multiplier);
     aFrame->code++;
     LuminosityPatch::SetStarBrightness(multiplier);
 }
+
 // ─── RTTI registration ───────────────────────────────────────────────────────
 
 void RegisterTypes()
