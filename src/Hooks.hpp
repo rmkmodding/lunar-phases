@@ -7,24 +7,23 @@
 namespace LunarPhases
 {
 
-/// Install the ResourceLoader path-redirect hook.  Call during plugin Load.
+/// Install the ResourceLoader hook (feeds the luminosity patch).  Call during plugin Load.
 void AttachHooks(const RED4ext::v1::Sdk* aSdk, RED4ext::v1::PluginHandle aHandle);
 
-/// Remove the ResourceLoader path-redirect hook.  Call during plugin Unload.
+/// Remove the ResourceLoader hook.  Call during plugin Unload.
 /// Any engine references still held are leaked rather than released, because the
 /// engine has already been torn down by the time plugins unload.
 void DetachHooks(const RED4ext::v1::Sdk* aSdk, RED4ext::v1::PluginHandle aHandle);
 
 /// Replace the resource inside the cached moon token with the texture for the
-/// given phase.  Safe to call from the game-logic thread at any time after the
-/// initial moon load has been captured by the hook.
+/// given phase.  No-op (with a warning) if the moon has not been loaded.
 void SwapMoonTexture(int32_t phase);
 
 /// Release the captured moon tokens and the saved phase resources.  Call in
 /// Shutdown OnEnter, while the engine systems that own these resources still exist.
 void ReleaseMoonResources();
 
-/// Returns true once the hook has captured a valid moon ResourceToken.
+/// Returns true once a loaded moon ResourceToken is tracked.
 bool IsMoonTokenCaptured();
 
 /// Enable or disable luminosity-patch OnLoaded callback registration inside the hook.

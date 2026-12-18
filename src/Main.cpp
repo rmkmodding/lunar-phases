@@ -69,7 +69,7 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
         // Store SDK/handle for logging inside LunarPhases native functions.
         LunarPhases::Init(aSdk, aHandle);
 
-        // Install the resource-path redirect hook.
+        // Install the resource-loader hook.
         LunarPhases::AttachHooks(aSdk, aHandle);
 
         // Register the LunarPhases native class, matching the SDK example pattern exactly.

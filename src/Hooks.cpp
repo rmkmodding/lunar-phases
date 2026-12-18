@@ -26,27 +26,61 @@ static void*                                        s_hookTargetByRequest   = nu
 static const RED4ext::v1::Sdk*                      s_sdk                   = nullptr;
 static RED4ext::v1::PluginHandle                    s_handle;
 
-// All distinct moon ResourceTokens the game currently holds.  SwapMoonTexture()
-// rewrites every tracked token so the live one (which may change on scene
-// transitions) always reflects the current phase.  Tokens with use count <= 1
-// are reaped - only we hold them; the game has released them.
+// Moon tokens from the loader cache (normally one); SwapMoonTexture() rewrites them all.
 static std::vector<RED4ext::SharedPtr<RED4ext::ResourceToken<>>> g_moonTokens;
 static std::mutex                                                g_moonTokensMutex;
+
+// Original moon.xbm resources, held so swapping them out of a token can't free them
+// (same use-after-free as g_phaseResources guards against).
+static std::vector<RED4ext::Handle<RED4ext::CResource>> g_originalMoonResources;
 
 // Gated to Running state: registering OnLoaded callbacks during the pre-Running
 // startup burst (~12 k loads) would flood the job queue and trigger a deadlock assertion.
 static std::atomic<bool>    s_runningActive{false};
 static std::atomic<int32_t> s_preRunningLoadCount{0}; // resets each Running enter
 
-// Canonical CResource handle for each phase; captured before any swap to prevent
-// premature ref-count drops when a moon token aliases g_phaseTokens[i].
+// Canonical CResource handle for each phase, held so swaps never free one.
 static RED4ext::Handle<RED4ext::CResource> g_phaseResources[kPhaseCount];
 
-// Remove tokens the game has released (use count <= 1; caller must hold g_moonTokensMutex).
-static void ReapDeadMoonTokensLocked()
+// Track the moon token the loader has cached; drop tokens the game has released.
+// Caller must hold g_moonTokensMutex.
+//
+// Since 2.51 the moon load no longer reaches the hook (inlined call site), so we look the
+// token up instead.  The cache entry is weak: while we hold the token the game gets it
+// back, already swapped, on reload.  So only reap (use count <= 1) tokens that are no
+// longer cached; the local `token` below keeps the cached one above 1.
+static void SyncMoonTokensLocked()
 {
+    RED4ext::SharedPtr<RED4ext::ResourceToken<>> token;
+
+    // Not after Shutdown released everything (same rule as the hook's OnLoaded callback).
+    auto* loader = s_runningActive.load(std::memory_order_relaxed) ? RED4ext::ResourceLoader::Get() : nullptr;
+    if (loader)
+        token = loader->FindToken(g_moonPath);
+
     std::erase_if(g_moonTokens,
         [](const auto& t) { return !t.instance || t.GetUseCount() <= 1; });
+
+    if (!token.instance || !token.instance->IsLoaded())
+        return;
+    const bool tracked = std::any_of(g_moonTokens.begin(), g_moonTokens.end(),
+        [&](const auto& t) { return t.instance == token.instance; });
+    if (tracked)
+        return;
+
+    {
+        std::lock_guard<RED4ext::SharedSpinLock> tokGuard(token.instance->lock);
+        const auto& original = token.instance->resource;
+        const bool known = std::any_of(g_originalMoonResources.begin(), g_originalMoonResources.end(),
+            [&](const auto& r) { return r.instance == original.instance; });
+        if (original.instance && !known)
+            g_originalMoonResources.push_back(original);
+    }
+
+    g_moonTokens.push_back(token);
+    if (s_sdk)
+        s_sdk->logger->InfoF(s_handle, "[Hook] Moon token found in loader cache token=0x%p",
+            static_cast<void*>(token.instance));
 }
 
 // ─── Hook detour ─────────────────────────────────────────────────────────────
@@ -56,34 +90,6 @@ static uintptr_t Hook_IssueLoadingRequest(
     RED4ext::SharedPtr<RED4ext::ResourceToken<>>& aOut,
     const RED4ext::ResourceRequest&               aRequest)
 {
-    if (aRequest.path == g_moonPath)
-    {
-        const int32_t phase = g_currentPhase.load(std::memory_order_relaxed);
-        RED4ext::ResourceRequest redirected{RED4ext::ResourcePath(kPhasePaths[phase])};
-        auto result = s_originalLoadByRequest(aThis, aOut, redirected);
-
-        if (aOut.instance)
-        {
-            // Track every distinct moon token.  Whichever one the renderer ends up
-            // reading, SwapMoonTexture() will update it because it rewrites all of them.
-            std::lock_guard<std::mutex> guard(g_moonTokensMutex);
-            ReapDeadMoonTokensLocked(); // drop tokens the game has since released
-            const bool isNew = std::none_of(g_moonTokens.begin(), g_moonTokens.end(),
-                [&](const auto& t) { return t.instance == aOut.instance; });
-            if (isNew)
-            {
-                g_moonTokens.push_back(aOut);
-                s_sdk->logger->InfoF(s_handle,
-                    "[Hook] Moon token captured phase=%d token=0x%p (tracked=%zu)",
-                    phase, static_cast<void*>(aOut.instance), g_moonTokens.size());
-            }
-        }
-        else
-            s_sdk->logger->Warn(s_handle, "[Hook] Moon token is null after redirect!");
-
-        return result;
-    }
-
     auto result = s_originalLoadByRequest(aThis, aOut, aRequest);
 
     const bool running = s_runningActive.load(std::memory_order_relaxed);
@@ -154,6 +160,8 @@ void DetachHooks(const RED4ext::v1::Sdk* aSdk, RED4ext::v1::PluginHandle aHandle
         std::lock_guard<std::mutex> guard(g_moonTokensMutex);
         if (!g_moonTokens.empty())
             new std::vector<RED4ext::SharedPtr<RED4ext::ResourceToken<>>>(std::move(g_moonTokens));
+        if (!g_originalMoonResources.empty())
+            new std::vector<RED4ext::Handle<RED4ext::CResource>>(std::move(g_originalMoonResources));
     }
     for (auto& r : g_phaseResources)
     {
@@ -167,6 +175,7 @@ void ReleaseMoonResources()
     {
         std::lock_guard<std::mutex> guard(g_moonTokensMutex);
         g_moonTokens.clear();
+        g_originalMoonResources.clear();
     }
     for (auto& r : g_phaseResources) r.Reset();
     if (s_sdk) s_sdk->logger->Info(s_handle, "[Hook] Moon tokens and phase resources released.");
@@ -175,6 +184,7 @@ void ReleaseMoonResources()
 bool IsMoonTokenCaptured()
 {
     std::lock_guard<std::mutex> guard(g_moonTokensMutex);
+    SyncMoonTokensLocked();
     return !g_moonTokens.empty();
 }
 
@@ -198,21 +208,13 @@ void SwapMoonTexture(int32_t phase)
     // Eagerly capture g_phaseResources for every phase that is already loaded,
     // before any swap loop overwrites a moon token's resource field.
     //
-    // Root cause guarded against: the ResourceLoader cache may return the exact same
-    // ResourceToken object for both g_phaseTokens[i] and the captured moon token
-    // (they share one token instance because the hook redirected moon.xbm to
-    // moon_phase_i.xbm and the loader hit its cache).  Overwriting that token's
-    // resource field inside the swap loop therefore also changes
-    // g_phaseTokens[i]->resource - dropping the Handle<CResource> ref count for the
-    // original phase-i texture to zero and freeing it while ArchiveXL (or the sky
-    // renderer) may still hold a raw pointer to it, leading to a dangling-pointer
-    // ACCESS_VIOLATION crash (typically surfacing ~30 min later when a GC pass or
-    // scene transition walks the freed address).
+    // Root cause guarded against: overwriting a token's resource field drops its
+    // reference to the old texture.  If that was the last strong reference, the texture
+    // is freed while ArchiveXL (or the sky renderer) may still point at it, crashing
+    // ~30 min later when a GC pass or scene transition walks the freed address.
     //
-    // Reading g_phaseTokens[i]->resource NOW, before any swap, captures the
-    // correct original CResource into g_phaseResources[i].  Subsequent swaps that
-    // overwrite the token's resource field no longer drop the ref count to zero
-    // because g_phaseResources[i] always holds one strong reference.
+    // g_phaseResources[i] holds one strong reference per phase texture, so swaps never
+    // free one.  g_originalMoonResources does the same for moon.xbm.
     for (int32_t i = 0; i < kPhaseCount; ++i)
     {
         if (!g_phaseResources[i].instance && g_phaseTokens[i].instance && g_phaseTokens[i].instance->IsLoaded())
@@ -243,7 +245,7 @@ void SwapMoonTexture(int32_t phase)
     size_t tracked = 0;
     {
         std::lock_guard<std::mutex> guard(g_moonTokensMutex);
-        ReapDeadMoonTokensLocked(); // drop tokens the game has since released
+        SyncMoonTokensLocked();
         if (g_moonTokens.empty())
         {
             if (s_sdk) s_sdk->logger->Warn(s_handle, "[Swap] No moon token captured yet.");
