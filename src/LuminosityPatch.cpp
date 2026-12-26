@@ -1,5 +1,6 @@
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_set>
 
 #include <Windows.h>
@@ -290,7 +291,13 @@ void TryRegisterToken(RED4ext::SharedPtr<RED4ext::ResourceToken<>> aToken)
     if (!aToken.instance) return;
     if (!aToken.instance->IsLoaded()) return;
 
-    auto* resource = aToken.instance->resource.instance;
+    // Copy the handle under the token lock so the resource can't be freed mid-scan.
+    RED4ext::Handle<RED4ext::CResource> resourceRef;
+    {
+        std::shared_lock<RED4ext::SharedSpinLock> tokenLock(aToken.instance->lock);
+        resourceRef = aToken.instance->resource;
+    }
+    auto* resource = resourceRef.instance;
     if (!resource) return;
 
     std::lock_guard<std::mutex> lock(s_mutex);
@@ -313,7 +320,8 @@ void TryRegisterToken(RED4ext::SharedPtr<RED4ext::ResourceToken<>> aToken)
         s_lightClass      = rtti->GetClass("LightAreaSettings");
     if (!s_atmosphereClass && !s_lightClass) return;
 
-    auto* type = resource->GetType();
+    // Guarded: a resource mid-teardown on another thread has a null vtable (crash report, 1.0.3).
+    auto* type = SafeGetType(resource);
     if (type != s_envParamClass && type != s_envDefinitionClass && type != s_sectorClass)
         return;
 
